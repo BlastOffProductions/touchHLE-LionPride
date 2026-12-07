@@ -1,8 +1,8 @@
-# touchHLE: high-level emulator for early iOS apps
+## touchHLE: high-level emulator for early iOS apps
 
-# This is an edited version of TouchHLE designed to run the game Lion Pride, the original creators have not endorsed this project in any way.
+#### This is an edited version of TouchHLE designed to run the game Lion Pride, the original creators have not endorsed this project in any way.
 
-# What we modified:
+#### What we modified:
 
 src/objc.rs
 src/objc/classes.rs
@@ -19,6 +19,12 @@ cg_bitmap_context.rs
 ui_application.rs
 environment.rs
 messages.rs
+
+## Here are some images from our own playtime
+<img width="595" height="395" alt="LionPrideScreenshot2" src="https://github.com/user-attachments/assets/f502bd2b-de57-493e-8272-9dd6f525fd7c" />
+<img width="600" height="397" alt="LionPrideScreenshot3" src="https://github.com/user-attachments/assets/7e744acc-4b93-43da-bc2c-47029818c620" />
+<img width="595" height="397" alt="LionPrideScreenshot1" src="https://github.com/user-attachments/assets/ee540863-a7bf-48ca-ad23-bc20cfc26a36" />
+
 
 **touchHLE** is a high-level emulator for early iOS apps. It runs on modern desktop operating systems and Android, and is written in Rust.
 
