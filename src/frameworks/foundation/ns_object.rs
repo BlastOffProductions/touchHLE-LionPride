@@ -19,11 +19,36 @@ use super::{NSTimeInterval, NSUInteger};
 use crate::frameworks::foundation::ns_run_loop::{add_perform_request, cancel_perform_requests};
 use crate::frameworks::foundation::ns_thread::detach_new_thread_inner;
 use crate::libc::semaphore::{host_destroy_semaphore, sem_wait};
-use crate::mem::MutVoidPtr;
+use crate::mem::{ConstVoidPtr, MutVoidPtr, Ptr};
+use crate::Environment;
 use crate::objc::{
     autorelease, id, msg, msg_class, msg_send, msg_send_no_type_checking, nil, objc_classes,
     retain, Class, ClassExports, NSZonePtr, ObjC, TrivialHostObject, SEL,
 };
+
+/// Shared implementation of `-methodForSelector:`, `+methodForSelector:` and
+/// `+instanceMethodForSelector:`. `class` is the class (or metaclass) in which
+/// the method is looked up.
+///
+/// Only methods implemented by the guest app can be returned, because host
+/// methods have no guest-callable address.
+fn method_for_selector(env: &mut Environment, class: Class, sel: SEL) -> ConstVoidPtr {
+    assert!(!sel.is_null());
+    if let Some(addr) = env.objc.method_guest_imp_address(class, sel) {
+        return Ptr::from_bits(addr);
+    }
+    let name = sel.as_str(&env.mem).to_string();
+    if env.objc.class_has_method(class, sel) {
+        panic!(
+            "methodForSelector: for host-implemented method \"{}\" is not supported yet",
+            name
+        );
+    }
+    panic!(
+        "methodForSelector: class does not implement \"{}\" (message forwarding is not supported)",
+        name
+    );
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -64,6 +89,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (bool)instancesRespondToSelector:(SEL)selector {
     env.objc.class_has_method(this, selector)
+}
+
++ (ConstVoidPtr)instanceMethodForSelector:(SEL)selector {
+    method_for_selector(env, this, selector)
+}
+
++ (ConstVoidPtr)methodForSelector:(SEL)selector {
+    let metaclass = ObjC::read_isa(this, &env.mem);
+    method_for_selector(env, metaclass, selector)
 }
 
 + (())cancelPreviousPerformRequestsWithTarget:(id)target selector:(SEL)selector object:(id)arg {
@@ -250,6 +284,11 @@ forUndefinedKey:(id)key { // NSString*
 
 - (bool)respondsToSelector:(SEL)selector {
     env.objc.object_has_method(&env.mem, this, selector)
+}
+
+- (ConstVoidPtr)methodForSelector:(SEL)selector {
+    let class = ObjC::read_isa(this, &env.mem);
+    method_for_selector(env, class, selector)
 }
 
 - (id)performSelector:(SEL)sel {
