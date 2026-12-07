@@ -8,12 +8,15 @@
 use super::ns_array;
 use super::ns_dictionary::DictionaryHostObject;
 use super::ns_enumerator::{fast_enumeration_helper, NSFastEnumerationState};
+use super::ns_keyed_archiver::{encode_object, get_value_to_encode_for_current_key};
+use super::ns_keyed_unarchiver;
 use super::NSUInteger;
 use crate::abi::DotDotDot;
 use crate::environment::Environment;
 use crate::mem::MutPtr;
 use crate::objc::{
-    autorelease, id, msg, msg_class, nil, objc_classes, retain, ClassExports, HostObject, NSZonePtr,
+    autorelease, id, msg, msg_class, nil, objc_classes, release, retain, Class, ClassExports,
+    HostObject, NSZonePtr,
 };
 
 /// Belongs to _touchHLE_NSSet
@@ -53,6 +56,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, new)
 }
 
++ (id)setWithSet:(id)set { // NSSet *
+    let new: id = msg![env; this alloc];
+    let new: id = msg![env; new initWithSet:set];
+    autorelease(env, new)
+}
+
 + (id)setWithObject:(id)object {
     assert!(object != nil);
     let new: id = msg![env; this alloc];
@@ -80,6 +89,47 @@ pub const CLASSES: ClassExports = objc_classes! {
             return false;
         }
         if msg![env; next isEqual:object] {
+            return true;
+        }
+    }
+}
+
+- (id)member:(id)object {
+    let enumerator: id = msg![env; this objectEnumerator];
+    loop {
+        let next: id = msg![env; enumerator nextObject];
+        if next == nil {
+            return nil;
+        }
+        if msg![env; next isEqual:object] {
+            return next;
+        }
+    }
+}
+
+- (bool)isSubsetOfSet:(id)other { // NSSet *
+    let enumerator: id = msg![env; this objectEnumerator];
+    loop {
+        let next: id = msg![env; enumerator nextObject];
+        if next == nil {
+            return true;
+        }
+        let contained: bool = msg![env; other containsObject:next];
+        if !contained {
+            return false;
+        }
+    }
+}
+
+- (bool)intersectsSet:(id)other { // NSSet *
+    let enumerator: id = msg![env; this objectEnumerator];
+    loop {
+        let next: id = msg![env; enumerator nextObject];
+        if next == nil {
+            return false;
+        }
+        let contained: bool = msg![env; other containsObject:next];
+        if contained {
             return true;
         }
     }
@@ -152,6 +202,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithArray:(id)array {
     env.objc.borrow_mut::<SetHostObject>(this).dict = set_from_array(env, array);
     this
+}
+
+- (id)initWithSet:(id)set { // NSSet *
+    env.objc.borrow_mut::<SetHostObject>(this).dict = set_from_set(env, set);
+    this
+}
+
+// NSCoding implementation
+- (id)initWithCoder:(id)coder {
+    init_with_coder_inner(env, this, coder)
+}
+- (())encodeWithCoder:(id)coder {
+    encode_with_coder_inner(env, this, coder)
 }
 
 - (())dealloc {
@@ -233,6 +296,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithArray:(id)array {
     env.objc.borrow_mut::<SetHostObject>(this).dict = set_from_array(env, array);
     this
+}
+
+- (id)initWithSet:(id)set { // NSSet *
+    env.objc.borrow_mut::<SetHostObject>(this).dict = set_from_set(env, set);
+    this
+}
+
+// NSCoding implementation
+- (id)initWithCoder:(id)coder {
+    init_with_coder_inner(env, this, coder)
+}
+- (())encodeWithCoder:(id)coder {
+    encode_with_coder_inner(env, this, coder)
 }
 
 - (id)initWithCapacity:(NSUInteger)_capacity {
@@ -323,6 +399,56 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 
+- (())addObjectsFromArray:(id)array { // NSArray *
+    // Real iOS enumerates whatever collection it is given, and apps do pass
+    // sets here, so don't assume an NSArray (no `objectAtIndex:`).
+    let enumerator: id = msg![env; array objectEnumerator];
+    loop {
+        let next: id = msg![env; enumerator nextObject];
+        if next == nil {
+            break;
+        }
+        () = msg![env; this addObject:next];
+    }
+}
+
+- (())minusSet:(id)other { // NSSet *
+    let enumerator: id = msg![env; other objectEnumerator];
+    loop {
+        let next: id = msg![env; enumerator nextObject];
+        if next == nil {
+            break;
+        }
+        () = msg![env; this removeObject:next];
+    }
+}
+
+- (())intersectSet:(id)other { // NSSet *
+    // Iterate over a snapshot, because we remove objects as we go.
+    let snapshot: id = msg![env; this allObjects];
+    let count: NSUInteger = msg![env; snapshot count];
+    for i in 0..count {
+        let next: id = msg![env; snapshot objectAtIndex:i];
+        let contained: bool = msg![env; other containsObject:next];
+        if !contained {
+            () = msg![env; this removeObject:next];
+        }
+    }
+}
+
+- (())setSet:(id)other { // NSSet *
+    if other == this {
+        return;
+    }
+    let snapshot: id = msg![env; other allObjects];
+    () = msg![env; this removeAllObjects];
+    let count: NSUInteger = msg![env; snapshot count];
+    for i in 0..count {
+        let next: id = msg![env; snapshot objectAtIndex:i];
+        () = msg![env; this addObject:next];
+    }
+}
+
 @end
 
 };
@@ -345,15 +471,81 @@ fn set_from_objects(env: &mut Environment, first_obj: id, args: DotDotDot) -> Di
     dict
 }
 
+/// Helper method shared between `initWithCoder:` of `_touchHLE_NSSet` and
+/// `_touchHLE_NSMutableSet`
+fn init_with_coder_inner(env: &mut Environment, set: id, coder: id) -> id {
+    // A set is archived like an array: `NS.objects` holds the members.
+    let class: Class = msg![env; coder class];
+    let keyed_unarch_class: Class = msg_class![env; NSKeyedUnarchiver class];
+    // TODO: support other kinds of coders, e.g. NIB archives
+    assert!(env.objc.class_is_subclass_of(class, keyed_unarch_class));
+    let objects = ns_keyed_unarchiver::decode_current_array(env, coder);
+
+    let null: id = msg_class![env; NSNull null];
+    let mut dict = <DictionaryHostObject as Default>::default();
+    for &object in &objects {
+        dict.insert(env, object, null, /* copy_key: */ false);
+    }
+    // The objects came out of the decoder retained, and inserting them into
+    // the dictionary retained them again, so give up the extra reference.
+    for object in objects {
+        release(env, object);
+    }
+    env.objc.borrow_mut::<SetHostObject>(set).dict = dict;
+    set
+}
+
+/// Helper method shared between `encodeWithCoder:` of `_touchHLE_NSSet` and
+/// `_touchHLE_NSMutableSet`
+fn encode_with_coder_inner(env: &mut Environment, set: id, coder: id) {
+    // TODO: support other kinds of coders, not only NSKeyedArchiver
+    let objects: Vec<id> = env
+        .objc
+        .borrow::<SetHostObject>(set)
+        .dict
+        .iter_keys()
+        .collect();
+    let mut encoded_vals = Vec::new();
+    for object in objects {
+        let uid = encode_object(env, coder, object);
+        encoded_vals.push(plist::Value::Uid(uid));
+    }
+    let scope = get_value_to_encode_for_current_key(env, coder);
+    scope.insert("NS.objects".to_string(), plist::Value::Array(encoded_vals));
+}
+
+/// Helper method shared between `initWithSet:` of `_touchHLE_NSSet` and
+/// `_touchHLE_NSMutableSet`
+fn set_from_set(env: &mut Environment, set: id) -> DictionaryHostObject {
+    let null: id = msg_class![env; NSNull null];
+
+    let mut dict = <DictionaryHostObject as Default>::default();
+    // Sending messages to nil is fine: `[NSSet setWithSet:nil]` is empty.
+    let enumerator: id = msg![env; set objectEnumerator];
+    loop {
+        let next: id = msg![env; enumerator nextObject];
+        if next == nil {
+            break;
+        }
+        dict.insert(env, next, null, /* copy_key: */ false);
+    }
+    dict
+}
+
 /// Helper method shared between `initWithArray:` of `_touchHLE_NSSet` and
 /// `_touchHLE_NSMutableSet`
 fn set_from_array(env: &mut Environment, array: id) -> DictionaryHostObject {
     let null: id = msg_class![env; NSNull null];
 
     let mut dict = <DictionaryHostObject as Default>::default();
-    let count: NSUInteger = msg![env; array count];
-    for i in 0..count {
-        let next: id = msg![env; array objectAtIndex:i];
+    // Enumerate rather than index, so any collection works (see
+    // `addObjectsFromArray:`).
+    let enumerator: id = msg![env; array objectEnumerator];
+    loop {
+        let next: id = msg![env; enumerator nextObject];
+        if next == nil {
+            break;
+        }
         dict.insert(env, next, null, /* copy_key: */ false);
     }
     dict
