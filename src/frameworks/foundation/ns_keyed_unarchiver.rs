@@ -144,6 +144,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 // They are all from the NSCoder abstract class and they return default values
 // if the key is unknown.
 
+- (bool)allowsKeyedCoding {
+    true
+}
+
 - (bool)decodeBoolForKey:(id)key { // NSString *
     get_value_to_decode_for_key(env, this, key)
         .is_some_and(|value| value.as_boolean().unwrap())
