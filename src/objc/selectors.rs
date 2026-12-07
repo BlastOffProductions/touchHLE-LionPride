@@ -282,3 +282,11 @@ pub(super) fn sel_registerName(env: &mut Environment, name: ConstPtr<u8>) -> SEL
     let name = name.to_string();
     env.objc.register_host_selector(name, &mut env.mem)
 }
+
+/// Standard Objective-C runtime function: get the name of a selector.
+///
+/// A [SEL] is already a pointer to its (null-terminated) name string in guest
+/// memory, so this just hands that pointer back.
+pub(super) fn sel_getName(_env: &mut Environment, sel: SEL) -> ConstPtr<u8> {
+    sel.0
+}
