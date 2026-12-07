@@ -467,6 +467,13 @@ fn substitute_classes(
         || name.starts_with("Flurry")
         || name.starts_with("Mobclix")
         || name.starts_with("OpenFeint")
+        // OpenFeint's internal classes, which all have an "OF" prefix followed
+        // by a capital letter (OFAchievement, OFNotification, OFXmlDocument…).
+        // The real ones depend on a live OpenFeint instance, which is faked.
+        || (name.len() > 2
+            && name.starts_with("OF")
+            && name.as_bytes()[2].is_ascii_uppercase())
+        || name.starts_with("PlayHaven")
         || name.starts_with("Tapjoy"))
     {
         return None;
@@ -1115,4 +1122,169 @@ pub(super) fn class_getMethodImplementation(env: &mut Environment, cls: Class, n
         }
         class = next;
     }
+}
+
+/// Layout of the guest-visible `struct objc_method` (what a `Method` points
+/// to).
+#[repr(C, packed)]
+#[allow(non_camel_case_types)]
+pub(super) struct objc_method {
+    name: SEL,
+    types: ConstPtr<u8>,
+    imp: GuestUSize,
+}
+unsafe impl SafeRead for objc_method {}
+
+impl ObjC {
+    /// Find the class in `cls`'s superclass chain that declares a method for
+    /// `sel`. Fake and unimplemented classes have no methods.
+    fn find_method_owner(&self, cls: Class, sel: SEL) -> Option<Class> {
+        let mut class = cls;
+        loop {
+            let host_object = self.get_host_object(class)?;
+            let ClassHostObject {
+                methods, superclass, ..
+            } = host_object.as_any().downcast_ref::<ClassHostObject>()?;
+            if methods.contains_key(&sel) {
+                return Some(class);
+            } else if *superclass == nil {
+                return None;
+            }
+            class = *superclass;
+        }
+    }
+}
+
+impl ObjC {
+    /// Get the guest address (with Thumb bit) of the guest implementation of
+    /// `sel` for `class`, searching the superclass chain. Returns [None] if
+    /// there is no such method or if it is implemented by the host.
+    pub fn method_guest_imp_address(&self, class: Class, sel: SEL) -> Option<GuestUSize> {
+        let owner = self.find_method_owner(class, sel)?;
+        let host_class: &ClassHostObject = self.borrow(owner);
+        match host_class.methods.get(&sel)? {
+            IMP::Guest(guest_imp) => Some(guest_imp.addr_with_thumb_bit()),
+            IMP::Host(_) => None,
+        }
+    }
+}
+
+/// Standard Objective-C runtime function. Returns a `Method` (pointer to a
+/// guest-memory `objc_method`) or NULL.
+///
+/// Note: for methods implemented by touchHLE itself (host methods) there is no
+/// guest function address, so the `imp` field is NULL for those.
+pub(super) fn class_getInstanceMethod(
+    env: &mut Environment,
+    cls: Class,
+    name: SEL,
+) -> MutPtr<objc_method> {
+    if cls == nil || name.is_null() {
+        return Ptr::null();
+    }
+    let Some(owner) = env.objc.find_method_owner(cls, name) else {
+        return Ptr::null();
+    };
+    let (imp, types) = {
+        let host_class: &ClassHostObject = env.objc.borrow(owner);
+        let imp = match host_class.methods.get(&name).unwrap() {
+            IMP::Guest(guest_imp) => guest_imp.addr_with_thumb_bit(),
+            IMP::Host(_) => 0,
+        };
+        let types = host_class
+            .guest_method_signatures
+            .get(&name)
+            .copied()
+            .unwrap_or(Ptr::null());
+        (imp, types)
+    };
+    let value = objc_method { name, types, imp };
+    if let Some(&existing) = env.objc.method_cache.get(&(owner, name)) {
+        // Refresh in case the method was replaced since last time.
+        env.mem.write(existing, value);
+        existing
+    } else {
+        let ptr = env.mem.alloc_and_write(value);
+        env.objc.method_cache.insert((owner, name), ptr);
+        ptr
+    }
+}
+
+/// Standard Objective-C runtime function: like [class_getInstanceMethod], but
+/// for class methods (looked up on the metaclass).
+pub(super) fn class_getClassMethod(
+    env: &mut Environment,
+    cls: Class,
+    name: SEL,
+) -> MutPtr<objc_method> {
+    if cls == nil {
+        return Ptr::null();
+    }
+    let metaclass = ObjC::read_isa(cls, &env.mem);
+    class_getInstanceMethod(env, metaclass, name)
+}
+
+pub(super) fn method_getImplementation(
+    env: &mut Environment,
+    method: MutPtr<objc_method>,
+) -> ConstVoidPtr {
+    if method.is_null() {
+        return Ptr::null();
+    }
+    let objc_method { name, imp, .. } = env.mem.read(method);
+    if imp == 0 {
+        log!(
+            "Warning: method_getImplementation() for method {} returning NULL (host methods are not supported)",
+            name.as_str(&env.mem)
+        );
+    }
+    Ptr::from_bits(imp)
+}
+
+pub(super) fn method_getTypeEncoding(
+    env: &mut Environment,
+    method: MutPtr<objc_method>,
+) -> ConstPtr<u8> {
+    if method.is_null() {
+        return Ptr::null();
+    }
+    let objc_method { types, .. } = env.mem.read(method);
+    types
+}
+
+/// Standard Objective-C runtime function: like `objc_getClass`, but returns
+/// nil instead of failing if the class doesn't exist.
+pub(super) fn objc_lookUpClass(env: &mut Environment, name: ConstPtr<u8>) -> id {
+    let name_str = env.mem.cstr_at_utf8(name).unwrap();
+    env.objc
+        .get_class(name_str, false, &env.mem)
+        .unwrap_or(nil)
+}
+
+/// Standard Objective-C runtime function. The returned string lives forever.
+pub(super) fn class_getName(env: &mut Environment, cls: Class) -> ConstPtr<u8> {
+    if let Some(&ptr) = env.objc.class_name_cache.get(&cls) {
+        return ptr;
+    }
+    let name = if cls == nil {
+        "nil".to_string()
+    } else {
+        env.objc
+            .try_get_class_name(cls)
+            .unwrap_or("nil")
+            .to_string()
+    };
+    let ptr = env.mem.alloc_and_write_cstr(name.as_bytes()).cast_const();
+    env.objc.class_name_cache.insert(cls, ptr);
+    ptr
+}
+
+/// Standard Objective-C runtime function.
+pub(super) fn object_getClassName(env: &mut Environment, obj: id) -> ConstPtr<u8> {
+    let cls = if obj == nil {
+        nil
+    } else {
+        ObjC::read_isa(obj, &env.mem)
+    };
+    class_getName(env, cls)
 }
