@@ -368,6 +368,23 @@ fn all_keys_common(env: &mut Environment, this: id) -> id {
     autorelease(env, res)
 }
 
+/// Helper function to share `allValues` implementations
+fn all_values_common(env: &mut Environment, this: id) -> id {
+    let host_obj: DictionaryHostObject = std::mem::take(env.objc.borrow_mut(this));
+    let values: Vec<id> = host_obj
+        .map
+        .values()
+        .flatten()
+        .map(|&(_key, value)| value)
+        .collect();
+    *env.objc.borrow_mut(this) = host_obj;
+    for &value in &values {
+        retain(env, value);
+    }
+    let res = ns_array::from_vec(env, values);
+    autorelease(env, res)
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -642,6 +659,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)allKeys {
     all_keys_common(env, this)
+}
+
+- (id)allValues {
+    all_values_common(env, this)
 }
 
 // NSFastEnumeration implementation
