@@ -1290,6 +1290,47 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this setString:new];
 }
 
+- (())replaceCharactersInRange:(NSRange)range
+                    withString:(id)a_string { // NSString*
+    assert_ne!(a_string, nil);
+    let total: NSUInteger = msg![env; this length];
+    assert!(range.location <= total && range.length <= total - range.location);
+
+    let left: id = if range.location == 0 {
+        get_static_str(env, "")
+    } else {
+        let left_range = NSRange {
+            location: 0,
+            length: range.location,
+        };
+        msg![env; this substringWithRange:left_range]
+    };
+
+    let idx_after_range = range.location + range.length;
+    let right: id = if idx_after_range == total {
+        get_static_str(env, "")
+    } else {
+        let right_range = NSRange {
+            location: idx_after_range,
+            length: total - idx_after_range,
+        };
+        msg![env; this substringWithRange:right_range]
+    };
+
+    let left_and_new: id = msg![env; left stringByAppendingString:a_string];
+    let res: id = msg![env; left_and_new stringByAppendingString:right];
+    () = msg![env; this setString:res];
+}
+
+- (())insertString:(id)a_string
+            atIndex:(NSUInteger)index { // NSString*
+    let range = NSRange {
+        location: index,
+        length: 0,
+    };
+    () = msg![env; this replaceCharactersInRange:range withString:a_string];
+}
+
 - (())deleteCharactersInRange:(NSRange)range {
     let location = range.location;
     let length = range.length;
