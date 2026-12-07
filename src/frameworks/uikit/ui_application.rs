@@ -7,6 +7,7 @@
 
 use super::ui_device::*;
 use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
+use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::{from_rust_string, get_static_str};
 use crate::frameworks::foundation::{ns_array, ns_string, NSInteger, NSUInteger};
 use crate::mem::MutPtr;
@@ -127,6 +128,32 @@ pub const CLASSES: ClassExports = objc_classes! {
         DeviceOrientation::LandscapeRight => UIDeviceOrientationLandscapeRight
     }
 }
+- (CGRect)statusBarFrame {
+    // The status bar is 20pt thick and runs along the top of the screen in the
+    // current orientation. Like on old iPhone OS, the frame is returned even
+    // if the status bar is hidden, and in landscape it is expressed in
+    // unrotated screen coordinates (a tall, thin rectangle).
+    const STATUS_BAR_HEIGHT: f32 = 20.0;
+    let screen: id = msg_class![env; UIScreen mainScreen];
+    let bounds: CGRect = msg![env; screen bounds];
+    let long_side = bounds.size.width.max(bounds.size.height);
+    let short_side = bounds.size.width.min(bounds.size.height);
+    let size = match env.window().current_rotation() {
+        DeviceOrientation::Portrait | DeviceOrientation::PortraitUpsideDown => CGSize {
+            width: short_side,
+            height: STATUS_BAR_HEIGHT,
+        },
+        DeviceOrientation::LandscapeLeft | DeviceOrientation::LandscapeRight => CGSize {
+            width: STATUS_BAR_HEIGHT,
+            height: long_side,
+        },
+    };
+    CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size,
+    }
+}
+
 - (())setStatusBarOrientation:(UIInterfaceOrientation)orientation {
     let prev_orientation = env.window().current_rotation();
     env.on_parent_stack_in_coroutine(|window, _| {window.rotate_device(match orientation {
