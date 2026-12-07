@@ -46,15 +46,18 @@ pub use selectors::{selector, SEL};
 use crate::mem::ConstVoidPtr;
 use crate::Environment;
 use classes::{
-    class_getInstanceSize, class_getMethodImplementation, class_getProperty, class_getSuperclass,
-    class_replaceMethod, objc_getClass, ClassHostObject, FakeClass, UnimplementedClass,
+    class_getClassMethod, class_getInstanceMethod, class_getInstanceSize,
+    class_getMethodImplementation, class_getName, class_getProperty, class_getSuperclass,
+    class_replaceMethod, method_getImplementation, method_getTypeEncoding, objc_getClass,
+    objc_lookUpClass, object_getClassName, objc_method, ClassHostObject, FakeClass,
+    UnimplementedClass,
 };
 pub(crate) use messages::objc_msgSend;
 use messages::{objc_msgSendSuper2, objc_msgSend_stret, MsgSendSignature, MsgSendSuperSignature};
 use methods::method_list_t;
 use objects::{objc_object, object_getClass, HostObjectEntry};
 use properties::{ivar_list_t, objc_copyStruct, objc_getProperty, objc_setProperty};
-use selectors::sel_registerName;
+use selectors::{sel_getName, sel_registerName};
 use synchronization::{objc_sync_enter, objc_sync_exit};
 
 /// Typedef for `NSZone *`. This is a [fossil type] found in the signature of
@@ -88,6 +91,14 @@ pub struct ObjC {
     /// Type information isn't part of the `objc_msgSend` ABI, so an alternative
     /// channel is needed.
     message_type_info: Option<(std::any::TypeId, &'static str)>,
+
+    /// Guest-memory `objc_method` structs handed out by
+    /// `class_getInstanceMethod` and friends, keyed by the class that declares
+    /// the method and the selector.
+    method_cache: HashMap<(Class, SEL), crate::mem::MutPtr<objc_method>>,
+
+    /// Guest-memory C strings handed out by `class_getName` and friends.
+    class_name_cache: HashMap<Class, crate::mem::ConstPtr<u8>>,
 }
 
 impl ObjC {
@@ -99,6 +110,8 @@ impl ObjC {
             sync_mutexes: HashMap::new(),
             initializer_threads: HashMap::new(),
             message_type_info: None,
+            method_cache: HashMap::new(),
+            class_name_cache: HashMap::new(),
         }
     }
 }
@@ -139,6 +152,14 @@ const FUNCTIONS: FunctionExports = &[
     export_c_func!(class_getSuperclass(_)),
     export_c_func!(class_getProperty(_, _)),
     export_c_func!(class_getMethodImplementation(_, _)),
+    export_c_func!(class_getInstanceMethod(_, _)),
+    export_c_func!(class_getClassMethod(_, _)),
+    export_c_func!(class_getName(_)),
+    export_c_func!(method_getImplementation(_)),
+    export_c_func!(method_getTypeEncoding(_)),
+    export_c_func!(objc_lookUpClass(_)),
+    export_c_func!(object_getClassName(_)),
+    export_c_func!(sel_getName(_)),
     export_c_func!(class_replaceMethod(_, _, _, _)),
     export_c_func!(objc_msgSend(_, _)),
     export_c_func!(objc_msgSend_stret(_, _, _)),
